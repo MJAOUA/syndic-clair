@@ -30,6 +30,18 @@ export function bilan(annee, depart, paiements, depenses) {
   for (const d of dans(depenses)) parCat[d.categorie] = (parCat[d.categorie] || 0) + d.montant;
   const depense = somme(dans(depenses)); return { ouverture, recu, depense, parCat, cloture: ouverture + recu - depense };
 }
+// Dépense moyenne des derniers mois complets (6 au plus) ; null s'il y a moins de 2 mois d'historique
+export function prevision(depenses, enCaisse, jour) {
+  const vifs = depenses.filter((x) => !x.annule), courant = jour.slice(0, 7), premier = vifs.map((x) => x.le.slice(0, 7)).sort()[0]; if (!premier) return null;
+  const mois = moisDus(premier, courant).slice(0, -1).slice(-6); if (mois.length < 2) return null;
+  const moyenne = Math.round(somme(vifs.filter((x) => mois.includes(x.le.slice(0, 7)))) / mois.length); return moyenne ? { moyenne, sur: mois.length, tient: Math.max(0, Math.floor(enCaisse / moyenne)) } : null;
+}
+// Message pour le groupe de l'immeuble : jamais de nom ni d'appartement
+export function pointDuMois(langue, { immeuble, mois, caisse: c, aJour, lotsN, depenses }) {
+  const vifs = depenses.filter((x) => !x.annule && x.le.startsWith(mois)), ar = langue === 'ar', m = (x) => ar ? dt(x).replace('DT', 'دينار') : dt(x), l = vifs.slice(0, 5).map((x) => `- ${x.libelle} : ${m(x.montant)}`); if (vifs.length > 5) l.push(ar ? `- مصاريف أخرى : ${m(somme(vifs.slice(5)))}` : `- Autres dépenses : ${m(somme(vifs.slice(5)))}`);
+  return (ar ? [`${immeuble}، ${mois.slice(5)}/${mois.slice(0, 4)}`, `في الصندوق : ${m(c)}`, `الشقق التي سدّدت : ${aJour} من ${lotsN}`, l.length ? `مصاريف الشهر : ${m(somme(vifs))}` : 'لا مصاريف هذا الشهر.', ...l, 'شكرا للجميع.']
+    : [`${immeuble}, ${nomMois(mois)}`, `En caisse : ${m(c)}`, `Appartements à jour : ${aJour} sur ${lotsN}`, l.length ? `Dépenses du mois : ${m(somme(vifs))}` : 'Aucune dépense ce mois-ci.', ...l, 'Merci à tous.']).join('\n');
+}
 // Totaux d'un vote : une voix par appartement
 export function depouiller(choix, votes) { const c = choix.map(() => 0); for (const v of votes) if (v.choix in c) c[v.choix]++; return c; }
 export function rappel(langue, { immeuble, lot, doit }) {

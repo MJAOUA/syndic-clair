@@ -32,7 +32,9 @@ export class Immeuble extends DurableObject {
   completer() {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS signalements(id INTEGER PRIMARY KEY, lot INTEGER NOT NULL, texte TEXT NOT NULL, le TEXT NOT NULL, etat TEXT NOT NULL, reponse TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sondages(id INTEGER PRIMARY KEY, question TEXT NOT NULL, choix TEXT NOT NULL, le TEXT NOT NULL, clos TEXT);
-      CREATE TABLE IF NOT EXISTS votes(sondage INTEGER NOT NULL, lot INTEGER NOT NULL, choix INTEGER NOT NULL, par TEXT NOT NULL, PRIMARY KEY(sondage, lot)) WITHOUT ROWID;`);
+      CREATE TABLE IF NOT EXISTS votes(sondage INTEGER NOT NULL, lot INTEGER NOT NULL, choix INTEGER NOT NULL, par TEXT NOT NULL, PRIMARY KEY(sondage, lot)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS contacts(id INTEGER PRIMARY KEY, metier TEXT NOT NULL, nom TEXT NOT NULL, tel TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS declarations(id INTEGER PRIMARY KEY, lot INTEGER NOT NULL, montant INTEGER NOT NULL, le TEXT NOT NULL, mode TEXT NOT NULL, note TEXT NOT NULL, etat TEXT NOT NULL, reponse TEXT NOT NULL);`);
   }
   async vivant() { const vu = await this.ctx.storage.get('vu') || 0; if (Date.now() - vu > 864e5) { await this.ctx.storage.put('vu', Date.now()); await this.ctx.storage.setAlarm(Date.now() + OUBLI); } }
   async qui(jeton) { return await this.ctx.storage.get('id') ? this.l('SELECT role, lot FROM acces WHERE hash=?', await hex(jeton))[0] || null : undefined; }
@@ -62,7 +64,8 @@ export class Immeuble extends DurableObject {
       // un voisin ne voit les totaux qu'après avoir voté, ou une fois le vote clos ; personne ne reçoit le choix des autres
       return { ...q, choix, n: v.length, syndic: v.filter((x) => x.par === 'syndic').length, mien: mien ? mien.choix : null, comptes: moi.role === 'syndic' || mien || q.clos ? depouiller(choix, v) : null, ...(moi.role === 'syndic' ? { lots: v.map((x) => x.lot) } : {}) };
     }), signalements = moi.role === 'syndic' ? this.l('SELECT * FROM signalements ORDER BY id DESC') : this.l('SELECT * FROM signalements WHERE lot=? ORDER BY id DESC', moi.lot);
-    const commun = { sondages, signalements, role: moi.role, nom, depart, caisse: caisse(depart, paiements, depenses), lotsN: vifs.length, aJour: vifs.filter((x) => s(x.id) >= 0).length, depenses, annonces };
+    const contacts = this.l('SELECT * FROM contacts ORDER BY id'), declarations = moi.role === 'syndic' ? this.l("SELECT * FROM declarations WHERE etat='attente' ORDER BY id") : this.l('SELECT * FROM declarations WHERE lot=? ORDER BY id DESC LIMIT 5', moi.lot);
+    const commun = { contacts, declarations, sondages, signalements, role: moi.role, nom, depart, caisse: caisse(depart, paiements, depenses), lotsN: vifs.length, aJour: vifs.filter((x) => s(x.id) >= 0).length, depenses, annonces };
     // totaux par année, sans nom : le voisin peut vérifier la caisse sans voir qui a payé
     const recus = {}; for (const p of paiements) if (!p.annule) { const a = p.le.slice(0, 4); recus[a] = (recus[a] || 0) + p.montant; }
     if (moi.role === 'voisin') { const l = lots.find((x) => x.id === moi.lot); return { ...commun, recus, lot: { ...l, solde: s(l.id) }, dus: de(dus, l.id), paiements: de(paiements, l.id) }; }
@@ -73,7 +76,7 @@ export class Immeuble extends DurableObject {
     const moi = await this.qui(jeton); if (moi === undefined) return refus('Immeuble introuvable', 404); if (!moi) return refus('Accès refusé', 403);
     await this.vivant(); this.completer();
     if (b.a !== 'etat') {
-      const ouvert = ['signaler', 'voter'].includes(b.a);
+      const ouvert = ['signaler', 'voter', 'declarer'].includes(b.a);
       if (moi.role !== 'syndic' && !ouvert) return refus('Réservé au syndic', 403);
       const r = ouvert ? this.participer(b, moi) : await this.agir(b, await hex(jeton)); if (r?.code) return r;
       if (r?.efface) return { code: 200, efface: true };
@@ -82,6 +85,14 @@ export class Immeuble extends DurableObject {
     return { code: 200, etat: await this.etat(moi) };
   }
   participer(b, moi) {
+    // « J'ai payé » : une simple déclaration. La caisse ne change que si le syndic confirme.
+    if (b.a === 'declarer') {
+      if (moi.role !== 'voisin') return refus('Réservé aux voisins', 403); if (!ID.test(b.cleEnvoi)) return refus('Demande invalide');
+      if (this.l('SELECT 1 FROM vus WHERE cle=?', b.cleEnvoi).length) return {};
+      if (!entier(b.montant) || !dateValide(b.le) || b.le > aujourdhui() || !Object.hasOwn(MODES, b.mode)) return refus('Montant ou date invalide');
+      if (this.l("SELECT count(*) n FROM declarations WHERE lot=? AND etat='attente'", moi.lot)[0].n >= 3) return refus('Vous avez déjà 3 paiements en attente de confirmation.', 409);
+      this.ctx.storage.transactionSync(() => { this.sql.exec("INSERT INTO declarations(lot,montant,le,mode,note,etat,reponse) VALUES(?,?,?,?,?,'attente','')", moi.lot, b.montant, b.le, b.mode, txt(b.note, 140)); this.sql.exec("DELETE FROM declarations WHERE etat<>'attente' AND id NOT IN (SELECT id FROM declarations ORDER BY id DESC LIMIT 1000)"); this.sql.exec('INSERT INTO vus VALUES(?)', b.cleEnvoi); }); return {};
+    }
     if (b.a === 'signaler') {
       const t = typeof b.texte === 'string' ? b.texte.trim().slice(0, 400) : ''; if (moi.role !== 'voisin') return refus('Réservé aux voisins', 403); if (!t || !ID.test(b.cleEnvoi)) return refus('Message vide');
       if (this.l('SELECT 1 FROM vus WHERE cle=?', b.cleEnvoi).length) return {};
@@ -97,10 +108,10 @@ export class Immeuble extends DurableObject {
   }
   async agir(b, hash) {
     const { a } = b, st = this.ctx.storage, lot = () => this.l('SELECT * FROM lots WHERE id=?', Number(b.lot))[0], un = (t) => this.l(`SELECT * FROM ${t} WHERE id=?`, Number(b.id))[0];
-    const libre = ['exceptionnel', 'cle', 'couper', 'couperSyndics', 'annuler', 'supprimer', 'oterAnnonce', 'suivre', 'clore'];
+    const libre = ['exceptionnel', 'cle', 'couper', 'couperSyndics', 'annuler', 'supprimer', 'oterAnnonce', 'suivre', 'clore', 'refuser', 'oterContact'];
     const f = await this.formule(); if (f.bloque && !libre.includes(a)) return refus('Clé d’accès expirée. La lecture et l’export restent ouverts ; enregistrez une clé pour continuer à écrire.', 402);
     // Un envoi répété après une coupure de réseau ne doit pas compter deux fois
-    const unique = ['lots', 'paiement', 'depense', 'exceptionnel', 'annonce', 'sondage'].includes(a);
+    const unique = ['lots', 'paiement', 'depense', 'exceptionnel', 'annonce', 'sondage', 'contact'].includes(a);
     if (unique) { if (!ID.test(b.cleEnvoi)) return refus('Demande invalide'); if (this.l('SELECT 1 FROM vus WHERE cle=?', b.cleEnvoi).length) return {}; }
     const noter = () => this.sql.exec('INSERT INTO vus VALUES(?)', b.cleEnvoi), plein = (t) => this.l(`SELECT count(*) n FROM ${t}`)[0].n >= MAX_LIGNES;
     if (f.bloque && a === 'exceptionnel') return refus('Clé d’accès expirée.', 402);
@@ -114,8 +125,16 @@ export class Immeuble extends DurableObject {
       return {};
     }
     if (a === 'lot') { const l = lot(), nom = txt(b.nom, 20); if (!l || !nom || !entier(b.montant, 0)) return refus('Appartement ou montant invalide'); if (this.l('SELECT id FROM lots WHERE lower(nom)=lower(?) AND retire IS NULL AND id<>?', nom, l.id).length) return refus(`L’appartement ${nom} existe déjà`); this.facturer(); this.sql.exec('UPDATE lots SET nom=?, occupant=?, montant=? WHERE id=?', nom, txt(b.occupant, 60), b.montant, l.id); return {}; }
-    if (a === 'retirer') { const l = lot(); if (!l || l.retire) return refus('Appartement introuvable'); this.facturer(); st.transactionSync(() => { this.sql.exec('UPDATE lots SET retire=? WHERE id=?', aujourdhui(), l.id); this.sql.exec('DELETE FROM acces WHERE lot=?', l.id); }); return {}; }
+    if (a === 'retirer') { const l = lot(); if (!l || l.retire) return refus('Appartement introuvable'); this.facturer(); st.transactionSync(() => { this.sql.exec('UPDATE lots SET retire=? WHERE id=?', aujourdhui(), l.id); this.sql.exec('DELETE FROM acces WHERE lot=?', l.id); this.sql.exec("UPDATE declarations SET etat='refuse', reponse='Appartement retiré' WHERE lot=? AND etat='attente'", l.id); }); return {}; }
     if (a === 'paiement') { const l = lot(); if (!l || !entier(b.montant) || !dateValide(b.le) || b.le > aujourdhui() || !Object.hasOwn(MODES, b.mode)) return refus('Montant ou date invalide'); if (plein('paiements')) return refus('Trop de lignes', 413); const id = st.transactionSync(() => { noter(); return this.sql.exec('INSERT INTO paiements(lot,montant,le,mode,note) VALUES(?,?,?,?,?) RETURNING id', l.id, b.montant, b.le, b.mode, txt(b.note, 140)).one().id; }); return { id }; }
+    if (a === 'confirmer' || a === 'refuser') {
+      const x = un('declarations'); if (!x) return refus('Déclaration introuvable'); if (x.etat !== 'attente') return refus('Ce paiement a déjà été traité.', 409);
+      if (a === 'refuser') { this.sql.exec("UPDATE declarations SET etat='refuse', reponse=? WHERE id=?", txt(b.reponse, 140), x.id); return {}; }
+      if (plein('paiements')) return refus('Trop de lignes', 413);
+      st.transactionSync(() => { this.sql.exec('INSERT INTO paiements(lot,montant,le,mode,note) VALUES(?,?,?,?,?)', x.lot, x.montant, x.le, x.mode, x.note); this.sql.exec("UPDATE declarations SET etat='accepte' WHERE id=?", x.id); }); return {};
+    }
+    if (a === 'contact') { const metier = txt(b.metier, 40), nom = txt(b.nom, 60), tel = txt(b.tel, 20); if (!metier || !/^\+?\d[\d ]{1,18}$/.test(tel)) return refus('Il faut un métier et un numéro de téléphone valide'); if (this.l('SELECT count(*) n FROM contacts')[0].n >= 30) return refus('30 contacts au maximum.', 409); st.transactionSync(() => { this.sql.exec('INSERT INTO contacts(metier,nom,tel) VALUES(?,?,?)', metier, nom, tel); noter(); }); return {}; }
+    if (a === 'oterContact') { this.sql.exec('DELETE FROM contacts WHERE id=?', Number(b.id)); return {}; }
     if (a === 'depense') { const libelle = txt(b.libelle, 100); if (!libelle || !entier(b.montant) || !dateValide(b.le) || b.le > aujourdhui() || !Object.hasOwn(CATEGORIES, b.categorie)) return refus('Libellé, montant ou date invalide'); if (b.photo && !this.l('SELECT 1 FROM photos WHERE id=?', String(b.photo)).length) return refus('La photo n’est pas arrivée, réessayez'); if (plein('depenses')) return refus('Trop de lignes', 413); st.transactionSync(() => { this.sql.exec('INSERT INTO depenses(libelle,categorie,montant,le,photo) VALUES(?,?,?,?,?)', libelle, b.categorie, b.montant, b.le, b.photo ? String(b.photo) : null); noter(); }); return {}; }
     if (a === 'exceptionnel') { const libelle = txt(b.libelle, 100), l = this.l('SELECT id FROM lots WHERE retire IS NULL'); if (!libelle || !entier(b.montant) || !l.length) return refus('Libellé ou montant invalide'); if (plein('dus')) return refus('Trop de lignes', 413); const g = alea(8); st.transactionSync(() => { for (const x of l) this.sql.exec('INSERT INTO dus(lot,libelle,montant,le,groupe) VALUES(?,?,?,?,?)', x.id, libelle, b.montant, aujourdhui(), g); noter(); }); return {}; }
     // Rien ne s'efface : une ligne annulée reste visible, avec sa date d'annulation.
