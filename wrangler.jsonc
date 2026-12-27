@@ -1,0 +1,10 @@
+{
+  "name": "syndic-clair",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-09-01",
+  "assets": { "directory": "./public", "run_worker_first": ["/api/*"] },
+  // LOTS_GRATUITS : au-delà, il faut une clé (page /admin). IMMEUBLES_MAX borne le stockage et la facture.
+  "vars": { "LOTS_GRATUITS": "6", "IMMEUBLES_MAX": "200" },
+  "durable_objects": { "bindings": [{ "name": "IMMEUBLES", "class_name": "Immeuble" }, { "name": "REGISTRE", "class_name": "Registre" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Immeuble", "Registre"] }]
+}

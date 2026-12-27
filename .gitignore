@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+captures/
+.dev.vars
+CLE-*.txt

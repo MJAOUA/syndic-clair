@@ -1,0 +1,17 @@
+{
+  "name": "syndic-clair",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8796 --inspector-port 9296 --var ADMIN_KEY:admin-local",
+    "test": "node --test tests/regles.test.mjs",
+    "test:api": "node tests/api.mjs",
+    "test:navigateur": "node tests/navigateur.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1",
+    "wrangler": "^4.177.0"
+  }
+}

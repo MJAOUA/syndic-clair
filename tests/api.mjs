@@ -1,0 +1,41 @@
+// Droits, calculs et clés, directement sur le serveur. Lancer « npm run dev » avant. L'immeuble créé est supprimé à la fin.
+import assert from 'node:assert/strict';
+import { aujourdhui, moisSuivant } from '../public/regles.js';
+const U = process.env.URL_TEST || 'http://localhost:8796', CLE_ADMIN = process.env.CLE_ADMIN || 'admin-local', cle = () => crypto.randomUUID().replaceAll('-', '');
+const poste = async (c, o, jeton, brut) => { const r = await fetch(U + c, { method: 'POST', headers: jeton ? { Authorization: 'Bearer ' + jeton } : {}, body: brut || JSON.stringify(o) }); return { s: r.status, ...(await r.json()) }; };
+const n = await poste('/api/nouveau', { nom: 'Test <b>API</b>', montant: 30000, depart: 100000 }); assert.equal(n.s, 200);
+const C = '/api/i/' + n.id, syn = (o) => poste(C, { cleEnvoi: cle(), ...o }, n.jeton); let k;
+try {
+  assert.equal((await poste(C, { a: 'etat' }, 'a'.repeat(64))).s, 403); assert.equal((await poste('/api/i/' + 'a'.repeat(32), { a: 'etat' }, n.jeton)).s, 404); assert.equal((await poste('/api/nouveau', { nom: '', montant: 1, depart: 0 })).s, 400);
+  // il y a deux mois -> trois cotisations
+  const j = aujourdhui(), [a, m] = j.split('-').map(Number), t = a * 12 + m - 3, depuis = `${Math.floor(t / 12)}-${String(t % 12 + 1).padStart(2, '0')}`; assert.equal(moisSuivant(moisSuivant(depuis)), j.slice(0, 7));
+  const base = { a: 'lots', montant: 30000, depuis, dette: 0 };
+  let r = await syn({ ...base, lots: [{ nom: 'A1', occupant: 'Secret Un' }, { nom: 'A2', occupant: 'Secret Deux' }] }); assert.equal(r.s, 200); assert.deepEqual(r.etat.lots.map((l) => l.solde), [-90000, -90000]); const [l1, l2] = r.etat.lots;
+  assert.equal((await syn({ ...base, lots: [{ nom: 'a1' }] })).s, 400, 'doublon'); assert.equal((await syn({ ...base, lots: 'BCDEF'.split('').map((nom) => ({ nom })) })).s, 402, 'limite gratuite');
+  // paiement envoyé deux fois avec la même clé : compté une fois
+  const p = { a: 'paiement', cleEnvoi: cle(), lot: l1.id, montant: 95000, le: j, mode: 'especes', note: '' }; const [x, y] = await Promise.all([syn(p), syn(p)]); assert.deepEqual([x.s, y.s], [200, 200]); r = await syn({ a: 'etat' }); assert.equal(r.etat.paiements.length, 1); assert.equal(r.etat.lots[0].solde, 5000); assert.equal(r.etat.caisse, 195000);
+  for (const mauvais of [{ montant: 0 }, { montant: -5 }, { montant: 1.5 }, { le: '2026-02-30' }, { le: '2099-01-01' }, { mode: 'toString' }, { lot: 999 }]) assert.equal((await syn({ ...p, cleEnvoi: cle(), ...mauvais })).s, 400, JSON.stringify(mauvais));
+  // photo et dépense
+  assert.equal((await poste(C + '/photo', null, n.jeton, '<svg/>')).s, 400); const jpg = new Uint8Array([0xff, 0xd8, 1, 2, 3]), ph = await poste(C + '/photo', null, n.jeton, jpg); assert.equal(ph.s, 200);
+  r = await syn({ a: 'depense', libelle: 'Ménage', categorie: 'menage', montant: 45000, le: j, photo: ph.id }); assert.equal(r.etat.caisse, 150000);
+  // voisin : son appartement seulement, aucune écriture
+  const v = (await syn({ a: 'inviter', lot: l2.id })).jeton, e = await poste(C, { a: 'etat' }, v); assert.equal(e.s, 200); const brut = JSON.stringify(e); assert.ok(!brut.includes('Secret Un') && !brut.includes('"A1"') && !('lots' in e.etat) && !('formule' in e.etat)); assert.equal(e.etat.lot.solde, -90000); assert.equal(e.etat.paiements.length, 0); assert.deepEqual([e.etat.aJour, e.etat.lotsN, e.etat.caisse], [1, 2, 150000]);
+  for (const act of ['paiement', 'infos', 'inviter', 'supprimer', 'annuler', 'cle']) assert.equal((await poste(C, { a: act }, v)).s, 403); assert.equal((await poste(C + '/photo', null, v, jpg)).s, 403);
+  const im = await fetch(U + C + '/photo/' + ph.id, { headers: { Authorization: 'Bearer ' + v } }); assert.deepEqual(new Uint8Array(await im.arrayBuffer()), jpg); assert.equal((await fetch(U + C + '/photo/' + ph.id, { headers: { Authorization: 'Bearer ' + 'b'.repeat(64) } })).status, 404);
+  // montant changé : le passé ne bouge pas ; exceptionnel puis annulation groupée ; annulation d'un paiement
+  r = await syn({ a: 'lot', lot: l2.id, nom: 'A2', occupant: '', montant: 50000 }); assert.equal(r.etat.lots[1].solde, -90000);
+  r = await syn({ a: 'exceptionnel', libelle: 'Façade', montant: 10000 }); assert.deepEqual(r.etat.lots.map((l) => l.solde), [-5000, -100000]); r = await syn({ a: 'annuler', table: 'dus', id: r.etat.dus.find((d) => d.groupe).id, tous: true }); assert.deepEqual(r.etat.lots.map((l) => l.solde), [5000, -90000]);
+  r = await syn({ a: 'annuler', table: 'paiements', id: r.etat.paiements[0].id }); assert.equal(r.etat.caisse, 55000); assert.equal(r.etat.paiements.length, 1, 'la ligne reste visible'); assert.equal((await syn({ a: 'annuler', table: 'acces', id: 1 })).s, 400);
+  // liens coupés
+  await syn({ a: 'couper', lot: l2.id }); assert.equal((await poste(C, { a: 'etat' }, v)).s, 403); const s2 = (await syn({ a: 'inviter' })).jeton; assert.equal((await poste(C, { a: 'etat' }, s2)).etat.role, 'syndic'); await syn({ a: 'couperSyndics' }); assert.equal((await poste(C, { a: 'etat' }, s2)).s, 403);
+  // clé : une par immeuble ; expirée, l'écriture se ferme et la lecture reste
+  if (CLE_ADMIN !== 'non') {
+    const adm = (o) => poste('/api/admin', o, CLE_ADMIN); assert.equal((await poste('/api/admin', { action: 'lister' }, 'faux')).s, 401); k = (await adm({ action: 'creer', nom: 'Test', fin: '2099-01-01' })).cle; assert.equal((await syn({ a: 'cle', cle: 'FAUX' })).s, 400); assert.equal((await syn({ a: 'cle', cle: k.toLowerCase() })).s, 200); r = await syn({ ...base, lots: 'BCDEFGH'.split('').map((nom) => ({ nom })) }); assert.equal(r.etat.lots.length, 9);
+    const n2 = await poste('/api/nouveau', { nom: 'Autre', montant: 0, depart: 0 }); assert.equal((await poste('/api/i/' + n2.id, { a: 'cle', cle: k }, n2.jeton)).s, 400, 'clé déjà prise'); await poste('/api/i/' + n2.id, { a: 'supprimer', nom: 'Autre' }, n2.jeton);
+    await adm({ action: 'fin', cle: k, fin: '2020-01-01' }); assert.equal((await syn(p)).s, 402); r = await syn({ a: 'etat' }); assert.ok(r.s === 200 && r.etat.formule.bloque);
+  }
+  console.log('PASS api');
+} catch (e) { console.log('ÉCHEC', e); process.exitCode = 1; } finally {
+  if (k) await poste('/api/admin', { action: 'supprimer', cle: k }, CLE_ADMIN);
+  assert.equal((await syn({ a: 'supprimer', nom: 'x' })).s, 400); const f = await syn({ a: 'supprimer', nom: 'Test <b>API</b>' }); assert.ok(f.efface, 'immeuble de test non supprimé'); assert.equal((await syn({ a: 'etat' })).s, 404);
+}
