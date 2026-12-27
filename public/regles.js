@@ -1,6 +1,7 @@
 // Règles de l'argent. Tous les montants sont en millimes (1 DT = 1000), jamais en décimales.
 export const CATEGORIES = { menage: ['🧹', 'Ménage'], electricite: ['💡', 'Électricité'], eau: ['🚰', 'Eau'], ascenseur: ['🛗', 'Ascenseur'], gardien: ['🔑', 'Gardien'], reparation: ['🔧', 'Réparation'], autre: ['📌', 'Autre'] };
 export const MODES = { especes: 'Espèces', virement: 'Virement', cheque: 'Chèque', autre: 'Autre' };
+export const SUIVI = { recu: '📨 Reçu', encours: '🔧 En cours', regle: '✅ Réglé' };
 export const MAX = 1e9; // un million de dinars
 export function lireMontant(t) {
   const s = String(t ?? '').replace(/[\s\u202f\u00a0]/g, '').replace(',', '.'); if (!/^\d{1,7}(\.\d{1,3})?$/.test(s)) return null;
@@ -29,6 +30,8 @@ export function bilan(annee, depart, paiements, depenses) {
   for (const d of dans(depenses)) parCat[d.categorie] = (parCat[d.categorie] || 0) + d.montant;
   const depense = somme(dans(depenses)); return { ouverture, recu, depense, parCat, cloture: ouverture + recu - depense };
 }
+// Totaux d'un vote : une voix par appartement
+export function depouiller(choix, votes) { const c = choix.map(() => 0); for (const v of votes) if (v.choix in c) c[v.choix]++; return c; }
 export function rappel(langue, { immeuble, lot, doit }) {
   return langue === 'ar'
     ? `السلام عليكم، تذكير ودّي من نقابة ${immeuble}: المبلغ المتبقّي على الشقة ${lot} هو ${dt(doit).replace('DT', 'دينار')}. شكرا على مساهمتكم في المحافظة على العمارة. إذا دفعتم مؤخّرا، الرجاء تجاهل هذه الرسالة.`

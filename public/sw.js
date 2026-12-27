@@ -1,5 +1,5 @@
 // Réseau d'abord, copie locale sinon : l'appli s'ouvre hors ligne sans jamais rester sur une vieille version.
-const CACHE = 'sc-1', FICHIERS = ['./', 'style.css', 'app.js', 'regles.js', 'exemple.js', 'qr.js', 'manifest.webmanifest', 'icone.svg', 'icone-192.png', 'icone-512.png'];
+const CACHE = 'sc-2', FICHIERS = ['./', 'style.css', 'app.js', 'regles.js', 'exemple.js', 'config.js', 'qr.js', 'manifest.webmanifest', 'icone.svg', 'icone-192.png', 'icone-512.png'];
 self.addEventListener('install', (e) => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FICHIERS))); });
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((l) => Promise.all(l.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {

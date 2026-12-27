@@ -2,7 +2,7 @@
 // Deux rôles, portés par un lien secret : « syndic » (tout voir, écrire) et « voisin » (la caisse et SON appartement).
 // Le tri se fait ici : un voisin ne reçoit jamais les noms ni les soldes des autres.
 import { DurableObject } from 'cloudflare:workers';
-import { CATEGORIES, MODES, MAX, moisValide, dateValide, aujourdhui, moisDus, moisSuivant, nomMois, solde, caisse } from '../public/regles.js';
+import { CATEGORIES, MODES, SUIVI, depouiller, MAX, moisValide, dateValide, aujourdhui, moisDus, moisSuivant, nomMois, solde, caisse } from '../public/regles.js';
 
 const MAX_PHOTO = 1.9e6, MAX_TOTAL = 300e6, OUBLI = 400 * 864e5, MAX_LOTS = 200, MAX_LIGNES = 20000;
 const ID = /^[a-f0-9]{32}$/, JETON = /^[a-f0-9]{64}$/;
@@ -28,6 +28,12 @@ export class Immeuble extends DurableObject {
     const jeton = alea(32); this.sql.exec('INSERT INTO acces VALUES(?,?,NULL,?)', await hex(jeton), 'syndic', aujourdhui());
     await this.ctx.storage.put({ id, nom, depart, montant, cle: '' }); await this.vivant(); return jeton;
   }
+  // Tables ajoutées après la première version : créées aussi dans les immeubles existants
+  completer() {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS signalements(id INTEGER PRIMARY KEY, lot INTEGER NOT NULL, texte TEXT NOT NULL, le TEXT NOT NULL, etat TEXT NOT NULL, reponse TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sondages(id INTEGER PRIMARY KEY, question TEXT NOT NULL, choix TEXT NOT NULL, le TEXT NOT NULL, clos TEXT);
+      CREATE TABLE IF NOT EXISTS votes(sondage INTEGER NOT NULL, lot INTEGER NOT NULL, choix INTEGER NOT NULL, par TEXT NOT NULL, PRIMARY KEY(sondage, lot)) WITHOUT ROWID;`);
+  }
   async vivant() { const vu = await this.ctx.storage.get('vu') || 0; if (Date.now() - vu > 864e5) { await this.ctx.storage.put('vu', Date.now()); await this.ctx.storage.setAlarm(Date.now() + OUBLI); } }
   async qui(jeton) { return await this.ctx.storage.get('id') ? this.l('SELECT role, lot FROM acces WHERE hash=?', await hex(jeton))[0] || null : undefined; }
   // Une ligne par mois et par appartement : changer le montant ne modifie jamais les mois passés.
@@ -51,7 +57,12 @@ export class Immeuble extends DurableObject {
     const lots = this.l('SELECT * FROM lots ORDER BY id'), dus = this.l('SELECT * FROM dus ORDER BY le DESC, id DESC'), paiements = this.l('SELECT * FROM paiements ORDER BY le DESC, id DESC'), depenses = this.l('SELECT * FROM depenses ORDER BY le DESC, id DESC'), annonces = this.l('SELECT * FROM annonces ORDER BY id DESC');
     const de = (l, id) => l.filter((x) => x.lot === id), vifs = lots.filter((x) => !x.retire), par = (l) => { const m = new Map(); for (const x of l) if (!x.annule) m.set(x.lot, (m.get(x.lot) || 0) + x.montant); return m; }, pd = par(dus), pp = par(paiements);
     const s = (id) => (pp.get(id) || 0) - (pd.get(id) || 0);
-    const commun = { role: moi.role, nom, depart, caisse: caisse(depart, paiements, depenses), lotsN: vifs.length, aJour: vifs.filter((x) => s(x.id) >= 0).length, depenses, annonces };
+    const voix = this.l('SELECT * FROM votes'), sondages = this.l('SELECT * FROM sondages ORDER BY id DESC').map((q) => {
+      const v = voix.filter((x) => x.sondage === q.id), mien = moi.lot ? v.find((x) => x.lot === moi.lot) : null, choix = JSON.parse(q.choix);
+      // un voisin ne voit les totaux qu'après avoir voté, ou une fois le vote clos ; personne ne reçoit le choix des autres
+      return { ...q, choix, n: v.length, syndic: v.filter((x) => x.par === 'syndic').length, mien: mien ? mien.choix : null, comptes: moi.role === 'syndic' || mien || q.clos ? depouiller(choix, v) : null, ...(moi.role === 'syndic' ? { lots: v.map((x) => x.lot) } : {}) };
+    }), signalements = moi.role === 'syndic' ? this.l('SELECT * FROM signalements ORDER BY id DESC') : this.l('SELECT * FROM signalements WHERE lot=? ORDER BY id DESC', moi.lot);
+    const commun = { sondages, signalements, role: moi.role, nom, depart, caisse: caisse(depart, paiements, depenses), lotsN: vifs.length, aJour: vifs.filter((x) => s(x.id) >= 0).length, depenses, annonces };
     // totaux par année, sans nom : le voisin peut vérifier la caisse sans voir qui a payé
     const recus = {}; for (const p of paiements) if (!p.annule) { const a = p.le.slice(0, 4); recus[a] = (recus[a] || 0) + p.montant; }
     if (moi.role === 'voisin') { const l = lots.find((x) => x.id === moi.lot); return { ...commun, recus, lot: { ...l, solde: s(l.id) }, dus: de(dus, l.id), paiements: de(paiements, l.id) }; }
@@ -60,21 +71,36 @@ export class Immeuble extends DurableObject {
   }
   async demande(jeton, b) {
     const moi = await this.qui(jeton); if (moi === undefined) return refus('Immeuble introuvable', 404); if (!moi) return refus('Accès refusé', 403);
-    await this.vivant();
+    await this.vivant(); this.completer();
     if (b.a !== 'etat') {
-      if (moi.role !== 'syndic') return refus('Réservé au syndic', 403);
-      const r = await this.agir(b, await hex(jeton)); if (r?.code) return r;
+      const ouvert = ['signaler', 'voter'].includes(b.a);
+      if (moi.role !== 'syndic' && !ouvert) return refus('Réservé au syndic', 403);
+      const r = ouvert ? this.participer(b, moi) : await this.agir(b, await hex(jeton)); if (r?.code) return r;
       if (r?.efface) return { code: 200, efface: true };
       return { code: 200, etat: await this.etat(moi), ...r };
     }
     return { code: 200, etat: await this.etat(moi) };
   }
+  participer(b, moi) {
+    if (b.a === 'signaler') {
+      const t = typeof b.texte === 'string' ? b.texte.trim().slice(0, 400) : ''; if (moi.role !== 'voisin') return refus('Réservé aux voisins', 403); if (!t || !ID.test(b.cleEnvoi)) return refus('Message vide');
+      if (this.l('SELECT 1 FROM vus WHERE cle=?', b.cleEnvoi).length) return {};
+      if (this.l("SELECT count(*) n FROM signalements WHERE lot=? AND etat<>'regle'", moi.lot)[0].n >= 10) return refus('Vous avez déjà 10 signalements en attente.', 409);
+      this.ctx.storage.transactionSync(() => { this.sql.exec("INSERT INTO signalements(lot,texte,le,etat,reponse) VALUES(?,?,?,'recu','')", moi.lot, t, aujourdhui()); this.sql.exec("DELETE FROM signalements WHERE etat='regle' AND id NOT IN (SELECT id FROM signalements ORDER BY id DESC LIMIT 500)"); this.sql.exec('INSERT INTO vus VALUES(?)', b.cleEnvoi); }); return {};
+    }
+    const q = this.l('SELECT * FROM sondages WHERE id=?', Number(b.id))[0], lot = moi.role === 'voisin' ? moi.lot : Number(b.lot);
+    if (!q) return refus('Vote introuvable'); if (q.clos) return refus('Ce vote est terminé.', 409);
+    if (!Number.isInteger(b.choix) || b.choix < 0 || b.choix >= JSON.parse(q.choix).length || !this.l('SELECT 1 FROM lots WHERE id=? AND retire IS NULL', lot).length) return refus('Choix invalide');
+    const v = this.l('SELECT par FROM votes WHERE sondage=? AND lot=?', q.id, lot)[0];
+    if (moi.role === 'syndic' && v?.par === 'voisin') return refus('Cet appartement a déjà voté lui-même.', 409);
+    this.sql.exec('INSERT INTO votes VALUES(?,?,?,?) ON CONFLICT(sondage,lot) DO UPDATE SET choix=excluded.choix, par=excluded.par', q.id, lot, b.choix, moi.role); return {};
+  }
   async agir(b, hash) {
     const { a } = b, st = this.ctx.storage, lot = () => this.l('SELECT * FROM lots WHERE id=?', Number(b.lot))[0], un = (t) => this.l(`SELECT * FROM ${t} WHERE id=?`, Number(b.id))[0];
-    const libre = ['exceptionnel', 'cle', 'couper', 'couperSyndics', 'annuler', 'supprimer', 'oterAnnonce'];
+    const libre = ['exceptionnel', 'cle', 'couper', 'couperSyndics', 'annuler', 'supprimer', 'oterAnnonce', 'suivre', 'clore'];
     const f = await this.formule(); if (f.bloque && !libre.includes(a)) return refus('Clé d’accès expirée. La lecture et l’export restent ouverts ; enregistrez une clé pour continuer à écrire.', 402);
     // Un envoi répété après une coupure de réseau ne doit pas compter deux fois
-    const unique = ['lots', 'paiement', 'depense', 'exceptionnel', 'annonce'].includes(a);
+    const unique = ['lots', 'paiement', 'depense', 'exceptionnel', 'annonce', 'sondage'].includes(a);
     if (unique) { if (!ID.test(b.cleEnvoi)) return refus('Demande invalide'); if (this.l('SELECT 1 FROM vus WHERE cle=?', b.cleEnvoi).length) return {}; }
     const noter = () => this.sql.exec('INSERT INTO vus VALUES(?)', b.cleEnvoi), plein = (t) => this.l(`SELECT count(*) n FROM ${t}`)[0].n >= MAX_LIGNES;
     if (f.bloque && a === 'exceptionnel') return refus('Clé d’accès expirée.', 402);
@@ -95,6 +121,9 @@ export class Immeuble extends DurableObject {
     // Rien ne s'efface : une ligne annulée reste visible, avec sa date d'annulation.
     if (a === 'annuler') { if (!['paiements', 'depenses', 'dus'].includes(b.table)) return refus('Demande invalide'); const x = un(b.table); if (!x || x.annule) return refus('Ligne introuvable ou déjà annulée'); if (x.groupe && b.tous) this.sql.exec('UPDATE dus SET annule=? WHERE groupe=? AND annule IS NULL', aujourdhui(), x.groupe); else this.sql.exec(`UPDATE ${b.table} SET annule=? WHERE id=?`, aujourdhui(), x.id); return {}; }
     if (a === 'annonce') { const t = typeof b.texte === 'string' ? b.texte.trim().slice(0, 600) : ''; if (!t) return refus('Annonce vide'); st.transactionSync(() => { this.sql.exec('INSERT INTO annonces(texte,le) VALUES(?,?)', t, aujourdhui()); this.sql.exec('DELETE FROM annonces WHERE id NOT IN (SELECT id FROM annonces ORDER BY id DESC LIMIT 100)'); noter(); }); return {}; }
+    if (a === 'sondage') { const question = txt(b.question, 200), choix = Array.isArray(b.choix) ? b.choix.map((x) => txt(x, 60)).filter(Boolean) : []; if (!question || choix.length < 2 || choix.length > 6 || new Set(choix.map((x) => x.toLowerCase())).size !== choix.length) return refus('Il faut une question et de 2 à 6 réponses différentes'); if (this.l('SELECT count(*) n FROM sondages WHERE clos IS NULL')[0].n >= 10) return refus('Déjà 10 votes ouverts. Terminez-en un d’abord.', 409); st.transactionSync(() => { this.sql.exec('INSERT INTO sondages(question,choix,le) VALUES(?,?,?)', question, JSON.stringify(choix), aujourdhui()); noter(); }); return {}; }
+    if (a === 'clore') { this.sql.exec('UPDATE sondages SET clos=? WHERE id=? AND clos IS NULL', aujourdhui(), Number(b.id)); return {}; }
+    if (a === 'suivre') { if (!un('signalements') || !Object.hasOwn(SUIVI, b.etat)) return refus('Signalement introuvable'); this.sql.exec('UPDATE signalements SET etat=?, reponse=? WHERE id=?', b.etat, txt(b.reponse, 300), Number(b.id)); return {}; }
     if (a === 'oterAnnonce') { this.sql.exec('DELETE FROM annonces WHERE id=?', Number(b.id)); return {}; }
     if (a === 'inviter') { const l = b.lot ? lot() : null; if (b.lot && (!l || l.retire)) return refus('Appartement introuvable'); if (this.l('SELECT count(*) n FROM acces WHERE lot IS ?', l?.id ?? null)[0].n >= 10) return refus('Déjà 10 liens. Coupez les anciens d’abord.', 409); const j = alea(32); this.sql.exec('INSERT INTO acces VALUES(?,?,?,?)', await hex(j), l ? 'voisin' : 'syndic', l?.id ?? null, aujourdhui()); return { jeton: j }; }
     if (a === 'couper') { this.sql.exec('DELETE FROM acces WHERE lot=?', Number(b.lot)); return {}; }
